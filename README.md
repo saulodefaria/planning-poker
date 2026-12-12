@@ -1,91 +1,72 @@
 # Planning Poker
 
-Real-time Planning Poker app for agile estimation. Built with React, Node.js, Socket.IO, and Redis.
+Real-time Planning Poker app for agile estimation. Built with React, Vite, Tailwind CSS, and **Cloudflare Workers + SQLite Durable Objects** (Hibernatable WebSockets + Alarms).
 
 ## Prerequisites
 
-- Node.js >= 20
-- Docker (for Redis via docker-compose) or Redis running locally
+- Node.js >= 22
 
 ## Setup
 
 ```bash
-cp .env.example .env   # adjust ports if needed
 npm install
 ```
 
-## Start Redis
-
-```bash
-docker compose up -d
-```
-
-Redis is exposed on port `6379` by default (configurable via `REDIS_PORT` in `.env`).
+No external Redis or Docker container is required — Wrangler emulates SQLite-backed Durable Objects locally.
 
 ## Development
 
 Run in two terminals:
 
 ```bash
-# Terminal 1 - Backend (reads PORT from .env, default 3000)
-npm run dev:server
+# Terminal 1 - Cloudflare Worker + Durable Object (default http://localhost:8787)
+npm run dev:worker
 
-# Terminal 2 - Frontend (reads VITE_PORT from .env, default 5173)
+# Terminal 2 - Vite Frontend (default http://localhost:5173, proxies /api and WebSockets to Wrangler)
 npm run dev:web
 ```
 
-Open [http://localhost:5173](http://localhost:5173) (or whatever `VITE_PORT` is set to)
+Open [http://localhost:5173](http://localhost:5173).
 
-## Production Build
+## Production Build & Local Preview
 
 ```bash
 npm run build
-npm start
+npm run preview
 ```
 
-The server runs on the defined port (default 3000) and serves the frontend.
+Wrangler builds the Worker + SQLite Durable Object and serves `web/dist` at [http://localhost:8787](http://localhost:8787).
 
-## Tests
+## Tests & Typecheck
 
 ```bash
+npm run lint
 npm test
 ```
 
-## Docker
+## Hosting
 
-```bash
-docker build -t planning-poker .
-docker run -p 3000:3000 -e REDIS_URL=redis://host.docker.internal:6379 planning-poker
-```
+Deployed to **Cloudflare Workers** at [poker.saulofaria.com](https://poker.saulofaria.com) via `npm run deploy` (and automatically on pushes to `main` via `.github/workflows/deploy.yml`).
 
-## Environment Variables
-
-| Variable                    | Default                  | Description                      |
-| --------------------------- | ------------------------ | -------------------------------- |
-| `NODE_ENV`                  | `development`            | Environment                      |
-| `PORT`                      | `3000`                   | Server port                      |
-| `VITE_PORT`                 | `5173`                   | Vite dev server port             |
-| `REDIS_PORT`                | `6379`                   | Redis host port (docker-compose) |
-| `REDIS_URL`                 | `redis://localhost:6379` | Redis connection URL             |
-| `ROOM_TTL_SECONDS`          | `86400`                  | Room expiry (24h)                |
-| `MAX_PARTICIPANTS_PER_ROOM` | `30`                     | Max users per room               |
+- Each room runs in its own SQLite-backed `RoomDurableObject` instance (`ROOMS.idFromName(roomId)`).
+- Real-time updates use native WebSockets with Cloudflare's **Hibernatable WebSockets API** and edge `"ping"` / `"pong"` auto-response.
+- Durable Object `alarm()` handles the 3-second reveal countdown, room timer completion/reset, and 24-hour room TTL cleanup.
 
 ## Architecture
 
 ```
 server/src/
-  domain/       # Types, business rules, pure functions
-  application/  # RoomService (orchestration)
-  infrastructure/ # Redis client and repository
-  realtime/     # Socket.IO event handlers
-  routes/       # REST endpoints
-  config/       # Environment config
+  worker.ts           # Cloudflare Worker entry point (REST + WebSocket upgrade + Static Assets)
+  durable-object/     # RoomDurableObject (Hibernatable WebSockets + Alarms) & RoomSession
+  domain/             # Types, business rules, pure functions
+  application/        # RoomService (orchestration)
+  infrastructure/     # RoomRepository interface
+  realtime/           # Typed JSON WebSocket protocol
+  config/             # Worker environment config
 
 web/src/
-  components/   # React UI components
-  hooks/        # useRoomSocket, useLocalRoomIdentity
-  services/     # REST calls, local persistence, page-state helpers
-  pages/        # HomePage, RoomPage
+  components/         # React UI components
+  hooks/              # useRoomSocket (native WebSocket), useLocalRoomIdentity, useRoomPageState
+  services/           # REST calls, local persistence, page-state helpers
+  pages/              # HomePage, RoomPage
 ```
-
-Single backend service serves the built frontend and hosts the Socket.IO server. Redis stores one JSON blob per room with a 24-hour sliding TTL.

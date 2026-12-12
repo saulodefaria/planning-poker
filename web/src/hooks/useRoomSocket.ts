@@ -1,6 +1,11 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { io, Socket } from "socket.io-client";
-import type { PaperBallThrowEvent, ParticipantNudgeEvent, RoomState, RoomError, VoteValue } from "../types";
+import type {
+  PaperBallThrowEvent,
+  ParticipantNudgeEvent,
+  RoomError,
+  RoomState,
+  VoteValue,
+} from "../types";
 
 interface UseRoomSocketOptions {
   roomId: string;
@@ -18,6 +23,21 @@ export interface JoinAck {
   error?: RoomError;
 }
 
+interface ServerEnvelope {
+  type: string;
+  requestId?: string;
+  payload?: unknown;
+}
+
+const INITIAL_RECONNECT_DELAY_MS = 500;
+const MAX_RECONNECT_DELAY_MS = 5000;
+const KEEPALIVE_INTERVAL_MS = 25000;
+
+function buildRoomWebSocketUrl(roomId: string): string {
+  const protocol = window.location.protocol === "https:" ? "wss:" : "ws:";
+  return `${protocol}//${window.location.host}/api/rooms/${encodeURIComponent(roomId)}/ws`;
+}
+
 export function useRoomSocket({
   roomId,
   onError,
@@ -25,7 +45,9 @@ export function useRoomSocket({
   onPaperBallThrown,
   onParticipantNudged,
 }: UseRoomSocketOptions) {
-  const socketRef = useRef<Socket | null>(null);
+  const socketRef = useRef<WebSocket | null>(null);
+  const pendingJoinsRef = useRef<Map<string, (ack: JoinAck) => void>>(new Map());
+  const requestSeqRef = useRef(0);
   const onErrorRef = useRef(onError);
   const onCountdownRef = useRef(onCountdown);
   const onPaperBallThrownRef = useRef(onPaperBallThrown);
@@ -44,28 +66,144 @@ export function useRoomSocket({
     setRoomState(null);
     setConnected(false);
 
-    const socket = io({ transports: ["websocket", "polling"] });
-    socketRef.current = socket;
+    let disposed = false;
+    let reconnectDelayMs = INITIAL_RECONNECT_DELAY_MS;
+    let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+    let keepaliveTimer: ReturnType<typeof setInterval> | null = null;
 
-    socket.on("connect", () => setConnected(true));
-    socket.on("disconnect", () => setConnected(false));
-    socket.on("room:state", (state: RoomState) => setRoomState(state));
-    socket.on("room:error", (error: RoomError) => onErrorRef.current?.(error));
-    socket.on("room:countdown", () => onCountdownRef.current?.());
-    socket.on("room:paper-ball-thrown", (event: PaperBallThrowEvent) => onPaperBallThrownRef.current?.(event));
-    socket.on("room:participant-nudged", (event: ParticipantNudgeEvent) => onParticipantNudgedRef.current?.(event));
+    const clearKeepalive = () => {
+      if (keepaliveTimer !== null) {
+        clearInterval(keepaliveTimer);
+        keepaliveTimer = null;
+      }
+    };
+
+    const failPendingJoins = () => {
+      for (const resolve of pendingJoinsRef.current.values()) {
+        resolve({
+          ok: false,
+          error: {
+            code: "INTERNAL_ERROR",
+            message: "Socket connection unavailable.",
+          },
+        });
+      }
+      pendingJoinsRef.current.clear();
+    };
+
+    const connect = () => {
+      if (disposed) return;
+
+      const ws = new WebSocket(buildRoomWebSocketUrl(roomId));
+      socketRef.current = ws;
+
+      ws.addEventListener("open", () => {
+        if (disposed || socketRef.current !== ws) {
+          ws.close();
+          return;
+        }
+        reconnectDelayMs = INITIAL_RECONNECT_DELAY_MS;
+        setConnected(true);
+        clearKeepalive();
+        keepaliveTimer = setInterval(() => {
+          if (ws.readyState === WebSocket.OPEN) {
+            ws.send("ping");
+          }
+        }, KEEPALIVE_INTERVAL_MS);
+      });
+
+      ws.addEventListener("message", (event) => {
+        if (disposed || typeof event.data !== "string" || event.data === "pong") {
+          return;
+        }
+
+        let message: ServerEnvelope;
+        try {
+          message = JSON.parse(event.data) as ServerEnvelope;
+        } catch {
+          return;
+        }
+
+        switch (message.type) {
+          case "room:join:ack": {
+            if (message.requestId) {
+              const resolver = pendingJoinsRef.current.get(message.requestId);
+              if (resolver) {
+                pendingJoinsRef.current.delete(message.requestId);
+                resolver(message.payload as JoinAck);
+              }
+            }
+            break;
+          }
+          case "room:state":
+            setRoomState(message.payload as RoomState);
+            break;
+          case "room:error":
+            onErrorRef.current?.(message.payload as RoomError);
+            break;
+          case "room:countdown":
+            onCountdownRef.current?.();
+            break;
+          case "room:paper-ball-thrown":
+            onPaperBallThrownRef.current?.(message.payload as PaperBallThrowEvent);
+            break;
+          case "room:participant-nudged":
+            onParticipantNudgedRef.current?.(message.payload as ParticipantNudgeEvent);
+            break;
+        }
+      });
+
+      ws.addEventListener("close", () => {
+        clearKeepalive();
+        if (socketRef.current === ws) {
+          socketRef.current = null;
+        }
+        failPendingJoins();
+        if (disposed) return;
+        setConnected(false);
+        reconnectTimer = setTimeout(() => {
+          reconnectTimer = null;
+          connect();
+        }, reconnectDelayMs);
+        reconnectDelayMs = Math.min(reconnectDelayMs * 2, MAX_RECONNECT_DELAY_MS);
+      });
+
+      ws.addEventListener("error", () => {
+        // Close event handles cleanup and reconnection
+      });
+    };
+
+    connect();
 
     return () => {
-      socket.disconnect();
+      disposed = true;
+      clearKeepalive();
+      if (reconnectTimer !== null) {
+        clearTimeout(reconnectTimer);
+      }
+      failPendingJoins();
+      const ws = socketRef.current;
       socketRef.current = null;
+      if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) {
+        ws.close(1000, "Leaving room");
+      }
     };
   }, [roomId]);
 
+  const sendMessage = useCallback((type: string, payload: unknown, requestId?: string) => {
+    const ws = socketRef.current;
+    if (!ws || ws.readyState !== WebSocket.OPEN) {
+      return false;
+    }
+    ws.send(JSON.stringify(requestId ? { type, requestId, payload } : { type, payload }));
+    return true;
+  }, []);
+
   const join = useCallback(
     (name: string, participantId?: string): Promise<JoinAck> => {
-      const socket = socketRef.current;
+      const ws = socketRef.current;
 
-      if (!socket) {
+      if (!ws || ws.readyState !== WebSocket.OPEN) {
         return Promise.resolve({
           ok: false,
           error: {
@@ -75,8 +213,16 @@ export function useRoomSocket({
         });
       }
 
+      const requestId = `join-${++requestSeqRef.current}`;
       return new Promise((resolve) => {
-        socket.emit("room:join", { roomId, name, participantId }, (ack: JoinAck) => resolve(ack));
+        pendingJoinsRef.current.set(requestId, resolve);
+        ws.send(
+          JSON.stringify({
+            type: "room:join",
+            requestId,
+            payload: { roomId, name, participantId },
+          }),
+        );
       });
     },
     [roomId],
@@ -84,70 +230,70 @@ export function useRoomSocket({
 
   const vote = useCallback(
     (participantId: string, voteValue: VoteValue | null) => {
-      socketRef.current?.emit("vote:set", { roomId, participantId, vote: voteValue });
+      sendMessage("vote:set", { roomId, participantId, vote: voteValue });
     },
-    [roomId],
+    [roomId, sendMessage],
   );
 
   const reveal = useCallback(() => {
-    socketRef.current?.emit("room:reveal", { roomId });
-  }, [roomId]);
+    sendMessage("room:reveal", { roomId });
+  }, [roomId, sendMessage]);
 
   const restart = useCallback(() => {
-    socketRef.current?.emit("room:restart", { roomId });
-  }, [roomId]);
+    sendMessage("room:restart", { roomId });
+  }, [roomId, sendMessage]);
 
   const startCountdown = useCallback(() => {
-    socketRef.current?.emit("room:countdown", { roomId });
-  }, [roomId]);
+    sendMessage("room:countdown", { roomId });
+  }, [roomId, sendMessage]);
 
   const throwPaperBall = useCallback(
     (fromParticipantId: string, toParticipantId: string) => {
-      socketRef.current?.emit("room:throw-paper-ball", { roomId, fromParticipantId, toParticipantId });
+      sendMessage("room:throw-paper-ball", { roomId, fromParticipantId, toParticipantId });
     },
-    [roomId],
+    [roomId, sendMessage],
   );
 
   const addTicket = useCallback(
     (url: string) => {
-      socketRef.current?.emit("ticket:add", { roomId, url });
+      sendMessage("ticket:add", { roomId, url });
     },
-    [roomId],
+    [roomId, sendMessage],
   );
 
   const removeTicket = useCallback(
     (key: string) => {
-      socketRef.current?.emit("ticket:remove", { roomId, key });
+      sendMessage("ticket:remove", { roomId, key });
     },
-    [roomId],
+    [roomId, sendMessage],
   );
 
   const setCurrentTicket = useCallback(
     (key: string | null) => {
-      socketRef.current?.emit("ticket:set-current", { roomId, key });
+      sendMessage("ticket:set-current", { roomId, key });
     },
-    [roomId],
+    [roomId, sendMessage],
   );
 
   const playTimer = useCallback(() => {
-    socketRef.current?.emit("room-timer:play", { roomId });
-  }, [roomId]);
+    sendMessage("room-timer:play", { roomId });
+  }, [roomId, sendMessage]);
 
   const pauseTimer = useCallback(() => {
-    socketRef.current?.emit("room-timer:pause", { roomId });
-  }, [roomId]);
+    sendMessage("room-timer:pause", { roomId });
+  }, [roomId, sendMessage]);
 
   const cancelTimer = useCallback(() => {
-    socketRef.current?.emit("room-timer:cancel", { roomId });
-  }, [roomId]);
+    sendMessage("room-timer:cancel", { roomId });
+  }, [roomId, sendMessage]);
 
   const addTimerMinute = useCallback(() => {
-    socketRef.current?.emit("room-timer:add-minute", { roomId });
-  }, [roomId]);
+    sendMessage("room-timer:add-minute", { roomId });
+  }, [roomId, sendMessage]);
 
   const subTimerMinute = useCallback(() => {
-    socketRef.current?.emit("room-timer:sub-minute", { roomId });
-  }, [roomId]);
+    sendMessage("room-timer:sub-minute", { roomId });
+  }, [roomId, sendMessage]);
 
   return {
     roomState,

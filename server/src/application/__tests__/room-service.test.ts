@@ -25,9 +25,6 @@ function createInMemoryRepo(): RoomRepository & { store: Map<string, Room> } {
 }
 
 const testConfig: Config = {
-  nodeEnv: "test",
-  port: 3000,
-  redisUrl: "redis://localhost:6379",
   roomTtlSeconds: 86400,
   maxParticipantsPerRoom: 30,
   maxNameLength: 30,

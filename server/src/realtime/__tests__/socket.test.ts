@@ -1,456 +1,292 @@
-import { describe, it, expect, beforeAll, afterAll, beforeEach } from "vitest";
-import { createServer } from "http";
-import { Server as SocketIOServer } from "socket.io";
-import { io as ioClient, Socket as ClientSocket } from "socket.io-client";
-import { registerSocketHandlers } from "../socket-handler.js";
+import { describe, it, expect, beforeEach } from "vitest";
 import { RoomService } from "../../application/room-service.js";
-import type { RoomRepository } from "../../infrastructure/room-repository.js";
-import type { Room } from "../../domain/types.js";
 import type { Config } from "../../config/env.js";
-
-function createInMemoryRepo(): RoomRepository {
-  const store = new Map<string, Room>();
-  return {
-    async create(room) {
-      store.set(room.id, structuredClone(room));
-    },
-    async get(roomId) {
-      const r = store.get(roomId);
-      return r ? structuredClone(r) : null;
-    },
-    async save(room) {
-      store.set(room.id, structuredClone(room));
-    },
-    async delete(roomId) {
-      store.delete(roomId);
-    },
-  };
-}
+import type { Room } from "../../domain/types.js";
+import {
+  COUNTDOWN_REVEAL_DELAY_MS,
+  emptySchedules,
+  RoomSession,
+  type RoomSchedules,
+  type RoomScheduleStore,
+  type RoomSocketPeer,
+} from "../../durable-object/room-session.js";
+import { ROOM_TIMER_ENDED_RESET_DELAY_MS } from "../../domain/room.js";
+import type { RoomRepository } from "../../infrastructure/room-repository.js";
+import type { ServerMessage } from "../protocol.js";
 
 const config: Config = {
-  nodeEnv: "test",
-  port: 0,
-  redisUrl: "",
   roomTtlSeconds: 86400,
   maxParticipantsPerRoom: 30,
   maxNameLength: 30,
 };
 
-const ROOM_NAME = "Sprint Planning";
+interface FakePeer extends RoomSocketPeer {
+  messages: ServerMessage[];
+  closed: boolean;
+}
 
-describe("Socket.IO handlers", () => {
-  let io: SocketIOServer;
-  let httpServer: ReturnType<typeof createServer>;
-  let service: RoomService;
-  let port: number;
-  const clients: ClientSocket[] = [];
+function createFakePeer(): FakePeer {
+  let participantId: string | null = null;
+  const peer: FakePeer = {
+    messages: [],
+    closed: false,
+    send(message) {
+      peer.messages.push(message);
+    },
+    getParticipantId() {
+      return participantId;
+    },
+    setParticipantId(id) {
+      participantId = id;
+    },
+    close() {
+      peer.closed = true;
+    },
+  };
+  return peer;
+}
 
-  function createClient(): ClientSocket {
-    const client = ioClient(`http://localhost:${port}`, {
-      transports: ["websocket"],
-    });
-    clients.push(client);
-    return client;
-  }
+function createTestHarness() {
+  let roomRecord: Room | null = null;
+  let schedules: RoomSchedules = emptySchedules();
+  let nextAlarmMs: number | null = null;
+  let currentTimeMs = Date.now();
+  const peers: FakePeer[] = [];
 
-  function waitForConnect(client: ClientSocket): Promise<void> {
-    return new Promise((resolve) => client.on("connect", resolve));
-  }
+  const repo: RoomRepository = {
+    async create(room) {
+      roomRecord = structuredClone(room);
+    },
+    async get(id) {
+      return roomRecord && roomRecord.id === id ? structuredClone(roomRecord) : null;
+    },
+    async save(room) {
+      roomRecord = structuredClone(room);
+    },
+    async delete() {
+      roomRecord = null;
+    },
+  };
 
-  beforeAll(async () => {
-    const repo = createInMemoryRepo();
-    service = new RoomService(repo, config);
-    httpServer = createServer();
-    io = new SocketIOServer(httpServer);
-    registerSocketHandlers(io, service);
+  const store: RoomScheduleStore = {
+    async getSchedules() {
+      return structuredClone(schedules);
+    },
+    async saveSchedules(next) {
+      schedules = structuredClone(next);
+    },
+    async clearAll() {
+      roomRecord = null;
+      schedules = emptySchedules();
+    },
+    async setAlarm(timestampMs) {
+      nextAlarmMs = timestampMs;
+    },
+    getPeers() {
+      return peers;
+    },
+    now() {
+      return currentTimeMs;
+    },
+  };
 
-    await new Promise<void>((resolve) => {
-      httpServer.listen(0, () => {
-        const addr = httpServer.address();
-        port = typeof addr === "object" && addr ? addr.port : 0;
-        resolve();
-      });
-    });
+  const service = new RoomService(repo, config);
+  const session = new RoomSession(service, store, config.roomTtlSeconds);
+
+  return {
+    service,
+    session,
+    connect() {
+      const peer = createFakePeer();
+      peers.push(peer);
+      return peer;
+    },
+    getNextAlarm: () => nextAlarmMs,
+    getRoomRecord: () => roomRecord,
+    advanceTime(ms: number) {
+      currentTimeMs += ms;
+    },
+  };
+}
+
+describe("RoomSession (Durable Object WebSocket + Alarm engine)", () => {
+  let h: ReturnType<typeof createTestHarness>;
+  let roomId: string;
+
+  beforeEach(async () => {
+    h = createTestHarness();
+    const created = await h.service.create("Sprint Planning");
+    roomId = created.roomId;
+    await h.session.onRoomCreated(roomId);
   });
 
-  afterAll(() => {
-    clients.forEach((c) => c.disconnect());
-    io.close();
-    httpServer.close();
+  it("joins two users, deduplicates names, and broadcasts room state", async () => {
+    const p1 = h.connect();
+    const p2 = h.connect();
+
+    await h.session.handleMessage(p1, {
+      type: "room:join",
+      requestId: "req-1",
+      payload: { roomId, name: "Alice" },
+    });
+
+    const ack1 = p1.messages.find((m) => m.type === "room:join:ack");
+    expect(ack1 && ack1.type === "room:join:ack" && ack1.requestId).toBe("req-1");
+    expect(ack1 && ack1.type === "room:join:ack" && ack1.payload.ok).toBe(true);
+    expect(ack1 && ack1.type === "room:join:ack" && ack1.payload.canonicalName).toBe("Alice");
+
+    await h.session.handleMessage(p2, {
+      type: "room:join",
+      requestId: "req-2",
+      payload: { roomId, name: "Alice" },
+    });
+
+    const ack2 = p2.messages.find((m) => m.type === "room:join:ack");
+    expect(ack2 && ack2.type === "room:join:ack" && ack2.payload.canonicalName).toBe("Alice (2)");
+
+    const lastState = p1.messages.filter((m) => m.type === "room:state").at(-1);
+    expect(lastState && lastState.type === "room:state" && lastState.payload.participants).toHaveLength(2);
   });
 
-  it("two users join and see each other", async () => {
-    const { roomId } = await service.create(ROOM_NAME);
+  it("hides votes during voting and exposes them on reveal", async () => {
+    const p1 = h.connect();
+    const p2 = h.connect();
 
-    const client1 = createClient();
-    const client2 = createClient();
-    await Promise.all([waitForConnect(client1), waitForConnect(client2)]);
+    await h.session.handleMessage(p1, { type: "room:join", payload: { roomId, name: "Alice" } });
+    await h.session.handleMessage(p2, { type: "room:join", payload: { roomId, name: "Bob" } });
+    const aliceId = p1.getParticipantId()!;
 
-    // Client 1 joins
-    const ack1 = await new Promise<any>((resolve) => {
-      client1.emit("room:join", { roomId, name: "Alice" }, resolve);
-    });
-    expect(ack1.ok).toBe(true);
-    expect(ack1.canonicalName).toBe("Alice");
-
-    // Client 2 joins and should see both participants via room:state
-    const statePromise = new Promise<any>((resolve) => {
-      client1.on("room:state", (state) => {
-        if (state.participants.length === 2) resolve(state);
-      });
+    await h.session.handleMessage(p1, {
+      type: "vote:set",
+      payload: { roomId, participantId: aliceId, vote: "8" },
     });
 
-    const ack2 = await new Promise<any>((resolve) => {
-      client2.emit("room:join", { roomId, name: "Bob" }, resolve);
-    });
-    expect(ack2.ok).toBe(true);
+    const votingState = p2.messages.filter((m) => m.type === "room:state").at(-1);
+    expect(votingState?.type).toBe("room:state");
+    if (votingState?.type === "room:state") {
+      const alice = votingState.payload.participants.find((p) => p.id === aliceId)!;
+      expect(alice.hasVoted).toBe(true);
+      expect(alice.vote).toBeNull();
+    }
 
-    const state = await statePromise;
-    expect(state.participants).toHaveLength(2);
-  });
+    await h.session.handleMessage(p1, { type: "room:reveal", payload: { roomId } });
 
-  it("vote broadcasts updated state", async () => {
-    const { roomId } = await service.create(ROOM_NAME);
-
-    const client1 = createClient();
-    const client2 = createClient();
-    await Promise.all([waitForConnect(client1), waitForConnect(client2)]);
-
-    const ack1 = await new Promise<any>((resolve) => {
-      client1.emit("room:join", { roomId, name: "Alice" }, resolve);
-    });
-
-    await new Promise<any>((resolve) => {
-      client2.emit("room:join", { roomId, name: "Bob" }, resolve);
-    });
-
-    // Client2 should receive state when client1 votes
-    const statePromise = new Promise<any>((resolve) => {
-      client2.on("room:state", (state) => {
-        const alice = state.participants.find((p: any) => p.name === "Alice");
-        if (alice?.hasVoted) resolve(state);
-      });
-    });
-
-    client1.emit("vote:set", {
-      roomId,
-      participantId: ack1.participantId,
-      vote: "5",
-    });
-
-    const state = await statePromise;
-    const alice = state.participants.find((p: any) => p.name === "Alice");
-    expect(alice.hasVoted).toBe(true);
-    expect(alice.vote).toBeNull(); // hidden during voting
-  });
-
-  it("reveal broadcasts revealed state", async () => {
-    const { roomId } = await service.create(ROOM_NAME);
-    await service.addTicket(roomId, "https://example.atlassian.net/browse/PROJ-123");
-
-    const client1 = createClient();
-    await waitForConnect(client1);
-
-    const ack = await new Promise<any>((resolve) => {
-      client1.emit("room:join", { roomId, name: "Alice" }, resolve);
-    });
-
-    client1.emit("vote:set", {
-      roomId,
-      participantId: ack.participantId,
-      vote: "5",
-    });
-
-    // Wait for vote state first
-    await new Promise<void>((resolve) => {
-      client1.on("room:state", (state) => {
-        if (state.status === "voting" && state.participants[0]?.hasVoted) resolve();
-      });
-    });
-
-    client1.removeAllListeners("room:state");
-
-    const revealPromise = new Promise<any>((resolve) => {
-      client1.on("room:state", (state) => {
-        if (state.status === "revealed") resolve(state);
-      });
-    });
-
-    client1.emit("room:reveal", { roomId });
-
-    const revealed = await revealPromise;
-    expect(revealed.status).toBe("revealed");
-    expect(revealed.participants[0].vote).toBe("5");
-    expect(revealed.stats).toBeTruthy();
-  });
-
-  it("revealed vote changes are broadcast with updated history", async () => {
-    const { roomId } = await service.create(ROOM_NAME);
-    await service.addTicket(roomId, "https://example.atlassian.net/browse/PROJ-123");
-
-    const client1 = createClient();
-    const client2 = createClient();
-    await Promise.all([waitForConnect(client1), waitForConnect(client2)]);
-
-    const alice = await new Promise<any>((resolve) => {
-      client1.emit("room:join", { roomId, name: "Alice" }, resolve);
-    });
-    const bob = await new Promise<any>((resolve) => {
-      client2.emit("room:join", { roomId, name: "Bob" }, resolve);
-    });
-
-    client1.emit("vote:set", {
-      roomId,
-      participantId: alice.participantId,
-      vote: "5",
-    });
-    client2.emit("vote:set", {
-      roomId,
-      participantId: bob.participantId,
-      vote: "8",
-    });
-
-    await new Promise<void>((resolve) => {
-      client1.on("room:state", (state) => {
-        const everyoneVoted = state.participants.every((participant: any) => participant.hasVoted);
-        if (state.status === "voting" && everyoneVoted) resolve();
-      });
-    });
-    client1.removeAllListeners("room:state");
-    client2.removeAllListeners("room:state");
-
-    const revealPromise = new Promise<void>((resolve) => {
-      client1.on("room:state", (state) => {
-        if (state.status === "revealed") resolve();
-      });
-    });
-    client1.emit("room:reveal", { roomId });
-    await revealPromise;
-    client1.removeAllListeners("room:state");
-
-    const updatedStatePromise = new Promise<any>((resolve) => {
-      client2.on("room:state", (state) => {
-        const aliceState = state.participants.find((participant: any) => participant.id === alice.participantId);
-        const aliceHistory = state.voteHistory[0]?.votes.find((vote: any) => vote.participantName === "Alice");
-
-        if (state.status === "revealed" && aliceState?.vote === "13" && aliceHistory?.vote === "13") {
-          resolve(state);
-        }
-      });
-    });
-
-    client1.emit("vote:set", {
-      roomId,
-      participantId: alice.participantId,
-      vote: "13",
-    });
-
-    const updated = await updatedStatePromise;
-    expect(updated.stats?.average).toBe(10.5);
-    expect(updated.voteHistory).toEqual([
-      expect.objectContaining({
-        ticketKey: "PROJ-123",
-        round: 1,
-        votes: [
-          { participantName: "Alice", vote: "13" },
-          { participantName: "Bob", vote: "8" },
-        ],
-      }),
-    ]);
-  });
-
-  it("restart broadcasts reset state", async () => {
-    const { roomId } = await service.create(ROOM_NAME);
-
-    const client1 = createClient();
-    await waitForConnect(client1);
-
-    const ack = await new Promise<any>((resolve) => {
-      client1.emit("room:join", { roomId, name: "Alice" }, resolve);
-    });
-
-    client1.emit("vote:set", {
-      roomId,
-      participantId: ack.participantId,
-      vote: "5",
-    });
-
-    // Wait for vote
-    await new Promise<void>((resolve) => {
-      client1.on("room:state", (state) => {
-        if (state.participants[0]?.hasVoted) resolve();
-      });
-    });
-    client1.removeAllListeners("room:state");
-
-    // Reveal
-    const revealPromise = new Promise<void>((resolve) => {
-      client1.on("room:state", (state) => {
-        if (state.status === "revealed") resolve();
-      });
-    });
-    client1.emit("room:reveal", { roomId });
-    await revealPromise;
-    client1.removeAllListeners("room:state");
-
-    // Restart
-    const restartPromise = new Promise<any>((resolve) => {
-      client1.on("room:state", (state) => {
-        if (state.round === 2) resolve(state);
-      });
-    });
-    client1.emit("room:restart", { roomId });
-
-    const restarted = await restartPromise;
-    expect(restarted.status).toBe("voting");
-    expect(restarted.round).toBe(2);
-    expect(restarted.participants[0].hasVoted).toBe(false);
-  });
-
-  it("paper ball throw is broadcast to everyone in the room", async () => {
-    const { roomId } = await service.create(ROOM_NAME);
-
-    const client1 = createClient();
-    const client2 = createClient();
-    await Promise.all([waitForConnect(client1), waitForConnect(client2)]);
-
-    const alice = await new Promise<any>((resolve) => {
-      client1.emit("room:join", { roomId, name: "Alice" }, resolve);
-    });
-
-    const bob = await new Promise<any>((resolve) => {
-      client2.emit("room:join", { roomId, name: "Bob" }, resolve);
-    });
-
-    const eventsPromise = Promise.all([
-      new Promise<any>((resolve) => {
-        client1.once("room:paper-ball-thrown", resolve);
-      }),
-      new Promise<any>((resolve) => {
-        client2.once("room:paper-ball-thrown", resolve);
-      }),
-    ]);
-
-    client1.emit("room:throw-paper-ball", {
-      roomId,
-      fromParticipantId: alice.participantId,
-      toParticipantId: bob.participantId,
-    });
-
-    const [senderEvent, targetEvent] = await eventsPromise;
-
-    for (const event of [senderEvent, targetEvent]) {
-      expect(event.roomId).toBe(roomId);
-      expect(event.fromParticipantId).toBe(alice.participantId);
-      expect(event.toParticipantId).toBe(bob.participantId);
-      expect(["left", "right"]).toContain(event.side);
-      expect(typeof event.id).toBe("string");
+    const revealedState = p2.messages.filter((m) => m.type === "room:state").at(-1);
+    if (revealedState?.type === "room:state") {
+      expect(revealedState.payload.status).toBe("revealed");
+      const alice = revealedState.payload.participants.find((p) => p.id === aliceId)!;
+      expect(alice.vote).toBe("8");
     }
   });
 
-  it("participant nudge is sent only to the clicked participant", async () => {
-    const { roomId } = await service.create(ROOM_NAME);
-
-    const client1 = createClient();
-    const client2 = createClient();
-    const client3 = createClient();
-    await Promise.all([waitForConnect(client1), waitForConnect(client2), waitForConnect(client3)]);
-
-    const alice = await new Promise<any>((resolve) => {
-      client1.emit("room:join", { roomId, name: "Alice" }, resolve);
-    });
-    const bob = await new Promise<any>((resolve) => {
-      client2.emit("room:join", { roomId, name: "Bob" }, resolve);
-    });
-    await new Promise<any>((resolve) => {
-      client3.emit("room:join", { roomId, name: "Carol" }, resolve);
+  it("schedules a 3s alarm for countdown reveal and deduplicates concurrent countdowns", async () => {
+    const p1 = h.connect();
+    await h.session.handleMessage(p1, { type: "room:join", payload: { roomId, name: "Alice" } });
+    await h.session.handleMessage(p1, {
+      type: "vote:set",
+      payload: { roomId, participantId: p1.getParticipantId()!, vote: "5" },
     });
 
-    const bobNudgePromise = new Promise<any>((resolve) => {
-      client2.once("room:participant-nudged", resolve);
-    });
-    const aliceNudgePromise = new Promise<string>((resolve) => {
-      client1.once("room:participant-nudged", () => resolve("received"));
-      setTimeout(() => resolve("timeout"), 100);
-    });
-    const carolNudgePromise = new Promise<string>((resolve) => {
-      client3.once("room:participant-nudged", () => resolve("received"));
-      setTimeout(() => resolve("timeout"), 100);
-    });
+    await h.session.handleMessage(p1, { type: "room:countdown", payload: { roomId } });
+    await h.session.handleMessage(p1, { type: "room:countdown", payload: { roomId } });
+    expect(p1.messages.filter((m) => m.type === "room:countdown")).toHaveLength(1);
+    expect(h.getNextAlarm()).not.toBeNull();
 
-    client1.emit("room:throw-paper-ball", {
-      roomId,
-      fromParticipantId: alice.participantId,
-      toParticipantId: bob.participantId,
-    });
+    h.advanceTime(COUNTDOWN_REVEAL_DELAY_MS);
+    await h.session.handleAlarm();
 
-    const [bobEvent, aliceResult, carolResult] = await Promise.all([
-      bobNudgePromise,
-      aliceNudgePromise,
-      carolNudgePromise,
-    ]);
+    const revealed = p1.messages.filter((m) => m.type === "room:state").at(-1);
+    expect(revealed?.type === "room:state" && revealed.payload.status).toBe("revealed");
 
-    expect(bobEvent.roomId).toBe(roomId);
-    expect(bobEvent.fromParticipantId).toBe(alice.participantId);
-    expect(bobEvent.fromParticipantName).toBe("Alice");
-    expect(bobEvent.toParticipantId).toBe(bob.participantId);
-    expect(aliceResult).toBe("timeout");
-    expect(carolResult).toBe("timeout");
+    // Manual restart after reveal resets to voting and clears any countdown alarm
+    await h.session.handleMessage(p1, { type: "room:restart", payload: { roomId } });
+    const restarted = p1.messages.filter((m) => m.type === "room:state").at(-1);
+    expect(restarted?.type === "room:state" && restarted.payload.status).toBe("voting");
   });
 
-  it("room timer actions are broadcast to every participant", async () => {
-    const { roomId } = await service.create(ROOM_NAME);
+  it("broadcasts paper-ball throw to room and sends nudge only to target participant", async () => {
+    const p1 = h.connect();
+    const p2 = h.connect();
+    const p3 = h.connect();
 
-    const client1 = createClient();
-    const client2 = createClient();
-    await Promise.all([waitForConnect(client1), waitForConnect(client2)]);
+    await h.session.handleMessage(p1, { type: "room:join", payload: { roomId, name: "Alice" } });
+    await h.session.handleMessage(p2, { type: "room:join", payload: { roomId, name: "Bob" } });
+    await h.session.handleMessage(p3, { type: "room:join", payload: { roomId, name: "Carol" } });
 
-    await new Promise<any>((resolve) => {
-      client1.emit("room:join", { roomId, name: "Alice" }, resolve);
+    await h.session.handleMessage(p1, {
+      type: "room:throw-paper-ball",
+      payload: {
+        roomId,
+        fromParticipantId: p1.getParticipantId()!,
+        toParticipantId: p2.getParticipantId()!,
+      },
     });
-    await new Promise<any>((resolve) => {
-      client2.emit("room:join", { roomId, name: "Bob" }, resolve);
+
+    expect(p1.messages.some((m) => m.type === "room:paper-ball-thrown")).toBe(true);
+    expect(p2.messages.some((m) => m.type === "room:paper-ball-thrown")).toBe(true);
+    expect(p3.messages.some((m) => m.type === "room:paper-ball-thrown")).toBe(true);
+
+    expect(p1.messages.some((m) => m.type === "room:participant-nudged")).toBe(false);
+    expect(p2.messages.some((m) => m.type === "room:participant-nudged")).toBe(true);
+    expect(p3.messages.some((m) => m.type === "room:participant-nudged")).toBe(false);
+  });
+
+  it("handles tickets and room timer alarms (finish + 3s reset)", async () => {
+    const p1 = h.connect();
+    await h.session.handleMessage(p1, { type: "room:join", payload: { roomId, name: "Alice" } });
+
+    await h.session.handleMessage(p1, {
+      type: "ticket:add",
+      payload: { roomId, url: "https://example.atlassian.net/browse/PROJ-42" },
+    });
+    const withTicket = p1.messages.filter((m) => m.type === "room:state").at(-1);
+    expect(withTicket?.type === "room:state" && withTicket.payload.currentTicketKey).toBe("PROJ-42");
+
+    await h.session.handleMessage(p1, { type: "room-timer:play", payload: { roomId } });
+    const playing = p1.messages.filter((m) => m.type === "room:state").at(-1);
+    expect(playing?.type === "room:state" && playing.payload.timer.status).toBe("running");
+
+    const endsAt = playing?.type === "room:state" ? playing.payload.timer.endsAtMs! : 0;
+    const msUntilEnd = Math.max(0, endsAt - Date.now());
+    h.advanceTime(msUntilEnd + 500);
+    await h.session.handleAlarm();
+
+    const ended = p1.messages.filter((m) => m.type === "room:state").at(-1);
+    expect(ended?.type === "room:state" && ended.payload.timer.status).toBe("ended");
+
+    h.advanceTime(ROOM_TIMER_ENDED_RESET_DELAY_MS + 10);
+    await h.session.handleAlarm();
+
+    const reset = p1.messages.filter((m) => m.type === "room:state").at(-1);
+    expect(reset?.type === "room:state" && reset.payload.timer.status).toBe("idle");
+  });
+
+  it("expires room state and closes connected sockets when TTL alarm fires", async () => {
+    const p1 = h.connect();
+    await h.session.handleMessage(p1, { type: "room:join", payload: { roomId, name: "Alice" } });
+
+    h.advanceTime(config.roomTtlSeconds * 1000 + 1);
+    await h.session.handleAlarm();
+
+    expect(p1.closed).toBe(true);
+    expect(h.getRoomRecord()).toBeNull();
+    expect(h.getNextAlarm()).toBeNull();
+  });
+
+  it("returns structured errors on invalid JSON or missing room", async () => {
+    const p1 = h.connect();
+    await h.session.handleRawMessage(p1, "{not-json");
+    expect(p1.messages.at(-1)).toEqual({
+      type: "room:error",
+      payload: { code: "INVALID_STATE", message: "Invalid message format" },
     });
 
-    const runningStatePromise = Promise.all([
-      new Promise<any>((resolve) => {
-        client1.on("room:state", (state) => {
-          if (state.timer?.status === "running") resolve(state);
-        });
-      }),
-      new Promise<any>((resolve) => {
-        client2.on("room:state", (state) => {
-          if (state.timer?.status === "running") resolve(state);
-        });
-      }),
-    ]);
-
-    client1.emit("room-timer:play", { roomId });
-    const [client1Running, client2Running] = await runningStatePromise;
-    expect(client1Running.timer.status).toBe("running");
-    expect(client2Running.timer.status).toBe("running");
-    expect(client1Running.timer.endsAtMs).toBeTypeOf("number");
-
-    client1.removeAllListeners("room:state");
-    client2.removeAllListeners("room:state");
-
-    const pausedStatePromise = Promise.all([
-      new Promise<any>((resolve) => {
-        client1.on("room:state", (state) => {
-          if (state.timer?.status === "paused") resolve(state);
-        });
-      }),
-      new Promise<any>((resolve) => {
-        client2.on("room:state", (state) => {
-          if (state.timer?.status === "paused") resolve(state);
-        });
-      }),
-    ]);
-
-    client2.emit("room-timer:pause", { roomId });
-    const [client1Paused, client2Paused] = await pausedStatePromise;
-    expect(client1Paused.timer.status).toBe("paused");
-    expect(client2Paused.timer.status).toBe("paused");
-    expect(client1Paused.timer.endsAtMs).toBeNull();
+    await h.session.handleMessage(p1, {
+      type: "room:join",
+      requestId: "req-missing",
+      payload: { roomId: "missing", name: "Alice" },
+    });
+    const ack = p1.messages.at(-1);
+    expect(ack?.type === "room:join:ack" && ack.payload.ok).toBe(false);
   });
 });

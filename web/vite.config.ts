@@ -9,7 +9,7 @@ const rootDir = path.resolve(__dirname, "..");
 export default defineConfig(({ mode }) => {
   const env = loadEnv(mode, rootDir, "");
 
-  const serverPort = parseInt(env.PORT || "3000", 10);
+  const workerPort = parseInt(env.WORKER_PORT || "8787", 10);
   const vitePort = parseInt(env.VITE_PORT || "5173", 10);
 
   return {
@@ -17,11 +17,11 @@ export default defineConfig(({ mode }) => {
     server: {
       port: vitePort,
       proxy: {
-        "/api": `http://localhost:${serverPort}`,
-        "/socket.io": {
-          target: `http://localhost:${serverPort}`,
+        "/api": {
+          target: `http://localhost:${workerPort}`,
           ws: true,
         },
+        "/health": `http://localhost:${workerPort}`,
       },
     },
     build: {

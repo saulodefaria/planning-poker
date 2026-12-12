@@ -1,4 +1,3 @@
-import { v4 as uuidv4 } from "uuid";
 import type { RoomRepository } from "../infrastructure/room-repository.js";
 import type { Config } from "../config/env.js";
 import type { Room, SerializedRoom, VoteValue } from "../domain/types.js";
@@ -39,12 +38,11 @@ export class RoomService {
     private readonly config: Config,
   ) {}
 
-  async create(name: string): Promise<{ roomId: string; roomName: string }> {
-    const roomId = uuidv4();
+  async create(name: string, explicitRoomId?: string): Promise<{ roomId: string; roomName: string }> {
+    const roomId = explicitRoomId ?? crypto.randomUUID();
     const validatedName = validateName(name, this.config.maxNameLength);
     const room = createRoom(roomId, validatedName);
     await this.repo.create(room, this.config.roomTtlSeconds);
-    console.log(`[Room] Created: ${roomId} (${validatedName})`);
     return { roomId, roomName: validatedName };
   }
 
@@ -89,7 +87,7 @@ export class RoomService {
     const existingNames = room.participants.map((p) => p.name);
     const canonicalName = deduplicateName(validatedName, existingNames);
 
-    const newId = participantId ?? uuidv4();
+    const newId = participantId ?? crypto.randomUUID();
     const participant = createParticipant(newId, canonicalName);
     room.participants.push(participant);
     room.updatedAt = new Date().toISOString();
